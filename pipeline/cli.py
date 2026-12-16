@@ -132,6 +132,8 @@ def main():
     p=sub.add_parser('refine');p.add_argument('--run',required=True);p.add_argument('--out',required=True);p.add_argument('--execution',choices=['isolated','batch'],default='isolated')
     p=sub.add_parser('export-rgba');p.add_argument('--producer',required=True);p.add_argument('--out',required=True);p.add_argument('--format',choices=['exr','png8'],default='exr')
     p.add_argument('--repairs', metavar='RECIPE.json', help='Apply localized corrections for this shot while exporting a new straight RGBA sequence')
+    p=sub.add_parser('devail',help='Lower veil coverage between strands into a new producer (refined A/F preserved)');p.add_argument('--producer',required=True);p.add_argument('--out',required=True)
+    p=sub.add_parser('_devail_worker');p.add_argument('--out',required=True)
     p=sub.add_parser('_worker');p.add_argument('phase',choices=['tile','foreground','pack']);p.add_argument('--out',required=True);p.add_argument('--local',type=int,required=True)
     p=sub.add_parser('_batch_worker');p.add_argument('phase',choices=['tile','foreground','pack']);p.add_argument('--out',required=True)
     args=parser.parse_args()
@@ -151,6 +153,12 @@ def main():
     elif args.action=='export-rgba':
         from .export import export_rgba
         result=export_rgba(args.producer,args.out,args.format,args.repairs)
+    elif args.action=='devail':
+        from .devail import run_devail
+        result=run_devail(args.producer,args.out)
+    elif args.action=='_devail_worker':
+        from .devail import compute_worker
+        result=compute_worker(args.out)
     elif args.action=='_batch_worker':
         from .refine import batch_worker
         result=batch_worker(args.phase,args.out)
