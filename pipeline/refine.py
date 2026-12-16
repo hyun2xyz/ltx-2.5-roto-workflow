@@ -5,7 +5,7 @@ import gc, json, os, shutil, sys, time
 from .common import REPO, command, read_json, save_json, sha
 from .media import bit_exact, make_trimap, pixel_sha, read_exr, require_f32, tile_geometry, white_alpha, write_exr
 
-METHOD = 'LTX_BF16_FHD_PRIOR__VITMATTE_BASE_F32_4K_R48__ML_CODED_V1'
+METHOD = 'LTX_BF16_FHD_PRIOR__VITMATTE_BASE_F32_UHD_R48__ML_CODED_V1'
 ML = dict(regularization=1e-5, n_small_iterations=10, n_big_iterations=2,
           small_size=32, return_background=False, gradient_weight=1.)
 CODE_SHA = sha(Path(__file__))
@@ -47,7 +47,7 @@ def load_tiled_context(cfg):
     if any(p.dtype!=torch.float32 for p in model.parameters()):raise ValueError('Model parameter precision changed')
     processor=VitMatteImageProcessor.from_pretrained(model_dir,local_files_only=True)
     return {'model':model,'processor':processor,'checkpoint_dtypes':weight_dtypes,
-            'geometry':tile_geometry(),'setup_seconds':time.perf_counter()-started}
+            'geometry':tile_geometry(*cfg.get('grid',(4096,2160))),'setup_seconds':time.perf_counter()-started}
 
 def tiled_frame(out, row, cfg, context=None):
     import numpy as np
@@ -57,7 +57,8 @@ def tiled_frame(out, row, cfg, context=None):
     model=context['model'];processor=context['processor'];weight_dtypes=context['checkpoint_dtypes']
     rgb=np.asarray(Image.open(row['inputs']['source']['path']).convert('RGB'))
     prior=read_exr(row['inputs']['raw_prior']['path'])['A']
-    if rgb.shape!=(2160,4096,3) or prior.shape!=(2160,4096):raise ValueError('Native4K grid required')
+    W,H=cfg.get('grid',(4096,2160))
+    if rgb.shape!=(H,W,3) or prior.shape!=(H,W):raise ValueError('Native UHD grid required')
     trimap=make_trimap(prior);Image.fromarray(trimap).save(out/'trimap.png')
     xs,ys,weight,norm=context['geometry'];accum=np.zeros_like(norm);coverage=np.zeros(norm.shape,np.uint8);metrics=[]
     for y in ys:
@@ -208,7 +209,7 @@ def batch_worker(phase,root):
     """One phase/process. Subset plans are allowed for bounded parity benchmarks."""
     if phase not in ('tile','foreground','pack'):raise ValueError('Unknown batch phase')
     root=Path(root).resolve();started=time.perf_counter();plan=read_json(root/'plan.json');frames=plan['frames']
-    if plan['method']!=METHOD or not 1<=len(frames)<=65 or len({r['local_index'] for r in frames})!=len(frames):
+    if plan['method']!=METHOD or not 1<=len(frames)<=129 or len({r['local_index'] for r in frames})!=len(frames):
         raise ValueError('Invalid immutable batch plan')
     with exclusive_lock(root/'.batch-worker.lock'):
         pending=[];reused=0
@@ -250,7 +251,8 @@ def run_refine(run,root,execution='isolated'):
 
 def run_refine_locked(run,root,execution):
     run=Path(run).resolve();root=Path(root).resolve();prior=read_json(run/'prior-ledger.json');cfg=read_json(run/'config.json')
-    if (prior['width'],prior['height'],prior['frame_count'],prior['fps'])!=(4096,2160,65,25):raise ValueError('Validated65/native4K/25fps ledger required')
+    if prior['width'] not in (4096,3840) or prior['height']!=2160 or prior['frame_count'] not in (65,129) or prior['fps']!=25 or len(prior['frames'])!=prior['frame_count']:raise ValueError('65/129-frame native UHD 25fps ledger required')
+    cfg=dict(cfg,grid=[prior['width'],prior['height']])
     plan={'method':METHOD,'config':cfg,'frames':prior['frames'],'prior_ledger_sha256':sha(run/'prior-ledger.json')}
     if (root/'plan.json').exists():
         if read_json(root/'plan.json')!=plan:raise ValueError('Existing run differs; preserve and use a new output directory')
@@ -266,13 +268,13 @@ def run_refine_locked(run,root,execution):
         if any(row is None for row in rows):raise RuntimeError('Batch did not produce every complete typed frame')
     else:
         rows=run_isolated_frames(root,prior,cfg)
-    ledger={'method':METHOD,'execution':execution,'width':4096,'height':2160,'fps':25,'frame_count':65,'frames':rows,
+    ledger={'method':METHOD,'execution':execution,'width':prior['width'],'height':prior['height'],'fps':25,'frame_count':prior['frame_count'],'frames':rows,
             'RGB':'original full-range BT709 code values; ML straight RGB3/noA; no extra EOTF',
             'alpha':'derivedF32 linear coverage, whiteRGBA; raw mapped prior preserved separately',
-            'frame_clock':'local0..64 = source75..139 by default; source index is ledger-authoritative',
+            'frame_clock':'local0..%d = source start..start+%d; source index is ledger-authoritative'%((prior['frame_count']-1,)*2),
             'visual_approval':False}
     save_json(root/'frame-ledger.json',ledger)
-    save_json(root/'completion.json',{'status':'ALL65_F32_TYPED_EXPORTS_COMPLETE_VISUAL_PENDING','files':260,'ledger_sha256':sha(root/'frame-ledger.json')})
+    save_json(root/'completion.json',{'status':'ALL%d_F32_TYPED_EXPORTS_COMPLETE_VISUAL_PENDING'%prior['frame_count'],'files':4*prior['frame_count'],'ledger_sha256':sha(root/'frame-ledger.json')})
     return {'status':'COMPLETE_REQUIRES_TEMPORAL_VISUAL_QA','execution':execution,'ledger':str(root/'frame-ledger.json')}
 
 def run_isolated_frames(root,prior,cfg):
@@ -288,5 +290,5 @@ def run_isolated_frames(root,prior,cfg):
             with log.open('ab') as stream:
                 command([exe,'-B','-m','pipeline','_worker',phase,'--out',root,'--local',str(local)],cwd=REPO,
                         stdout=stream,stderr=stream,timeout=1200)
-        rows.append(read_json(receipt));print(json.dumps({'completed_frame':local+1,'total':65}),flush=True)
+        rows.append(read_json(receipt));print(json.dumps({'completed_frame':local+1,'total':len(prior['frames'])}),flush=True)
     return rows

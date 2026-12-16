@@ -72,12 +72,15 @@ def white_alpha(path, alpha):
     one = np.ones_like(alpha)
     write_exr(path, {'R': one, 'G': one, 'B': one, 'A': alpha}, 'coverage-data')
 
-def map_prior(alpha):
+GRIDS = {(4096, 2160): (37, 1050), (3840, 2160): (4, 1084)}  # FHD-prior rows that hold picture, per source grid
+
+def map_prior(alpha, grid=(4096, 2160)):
     import cv2
     if require_f32(alpha).shape != (1088, 1920):
         raise ValueError('This profile expects the 1920x1088 prior')
-    # Validated4096x2160 source fit has37 top/38 bottom pixels of padding.
-    return cv2.resize(alpha[37:1050, :], (4096, 2160), interpolation=cv2.INTER_LINEAR)
+    # 4096x2160 fits 1920x1013 (pad37/38); 3840x2160 fits 1920x1080 (pad4/4).
+    top, bottom = GRIDS[tuple(grid)]
+    return cv2.resize(alpha[top:bottom, :], tuple(grid), interpolation=cv2.INTER_LINEAR)
 
 def make_trimap(prior):
     import cv2
@@ -92,12 +95,17 @@ def make_trimap(prior):
     trimap[bg] = 0; trimap[fg] = 255
     return trimap  # Seed classification only; the final alpha is never eroded/thresholded.
 
-def tile_geometry():
+def tile_geometry(width=4096, height=2160):
     import numpy as np
-    origins_x = list(range(0, 3073, 512)); origins_y = [0, 512, 1024, 1136]
+    if (width, height) not in GRIDS:
+        raise ValueError('Unsupported UHD grid')
+    origins_x = list(range(0, width - 1024 + 1, 512))
+    if origins_x[-1] != width - 1024:
+        origins_x.append(width - 1024)  # 3840: last column at 2816, still 7 columns
+    origins_y = [0, 512, 1024, 1136]
     w = np.sin(np.pi * (np.arange(1024, dtype=np.float64) + .5) / 1024) ** 2
     weight = (w[:, None] * w[None, :]).astype(np.float32)
-    norm = np.zeros((2160, 4096), np.float32)
+    norm = np.zeros((height, width), np.float32)
     for y in origins_y:
         for x in origins_x:
             norm[y:y+1024, x:x+1024] += weight

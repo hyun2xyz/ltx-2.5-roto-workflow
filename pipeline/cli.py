@@ -1,9 +1,11 @@
-"""Small replay CLI for the validated65-frame25fps profile. No MCP or private skills."""
+"""Small replay CLI for the validated 25fps UHD profile (65 or 129 frames). No MCP or private skills."""
 from pathlib import Path
-import argparse, copy, json, shutil, time, uuid
+import argparse, copy, json, shutil, sys, time, uuid
 from fractions import Fraction
 from .common import REPO, command, config, frame_contract, read_json, save_json, sha
 from .local_api import LocalAPI, check_schema, status, submit
+
+FRAME_COUNTS = (65, 129)  # 1 + 32k: Fusion33 temporal tiles at stride 32 cover the clip exactly
 
 def replace_values(value, replacements):
     if isinstance(value, dict):
@@ -18,11 +20,17 @@ def prepare(cfg, source, run):
         raise FileExistsError('Use a new run directory; existing runs are preserved')
     probe = json.loads(command([cfg['ffprobe'], '-v', 'error', '-show_streams', '-of', 'json', source], capture_output=True).stdout)
     stream = next(s for s in probe['streams'] if s['codec_type'] == 'video')
-    if ((stream['width'], stream['height']) != (4096, 2160) or Fraction(stream['avg_frame_rate']) != 25
-            or stream.get('color_space') != 'bt709' or stream.get('color_range') != 'tv'):
-        raise ValueError('This packaged profile requires4096x2160/25fps/BT709 limited source; adapt a copied profile explicitly')
+    from .media import GRIDS
+    grid = (stream['width'], stream['height'])
+    count = cfg.get('frame_count', 65)
+    if count not in FRAME_COUNTS:
+        raise ValueError('frame_count must be one of %s (Fusion33 tiles at stride 32)' % (FRAME_COUNTS,))
+    if (grid not in GRIDS or Fraction(stream['avg_frame_rate']) != 25 or Fraction(stream['r_frame_rate']) != 25
+            or stream.get('color_space') != 'bt709' or stream.get('color_range') != 'tv'
+            or int(stream.get('nb_frames', 0)) < cfg['start_frame'] + count):
+        raise ValueError('UHD profile requires 4096x2160 or 3840x2160, 25fps, BT709 limited, and frame_count frames after start')
     run.mkdir(parents=True)
-    start = cfg['start_frame']; count = 65
+    start = cfg['start_frame']
     prefix = 'LTX_ROTO_' + uuid.uuid4().hex[:12]
     for folder in ('source', 'source_fhd'):
         (run / 'assets' / folder).mkdir(parents=True)
@@ -43,19 +51,25 @@ def prepare(cfg, source, run):
                     **{'__' + k.upper() + '__': v for k, v in cfg['registered_models'].items()}}
     prompt = replace_values(read_json(REPO / 'workflows/ltx_fusion65_api.json'), replacements)
     ui = replace_values(read_json(REPO / 'workflows/ltx_fusion65_ui.json'), replacements)
+    prompt['5']['inputs']['frame_load_cap'] = count; prompt['10']['inputs']['length'] = count
+    for node in ui['nodes']:
+        if node['id'] == 5:
+            node['widgets_values']['frame_load_cap'] = count; node['widgets_values']['videopreview']['params']['frame_load_cap'] = count
+        elif node['id'] == 10:
+            node['widgets_values'][2] = count
     check_schema(LocalAPI(cfg['comfy_url']), prompt, cfg['required_server_flags'])
     # Absolute reference is intentional: VHS_LoadVideoPath reads the local machine only.
     if prompt['5']['inputs']['video'] != str(reference.resolve()):
         raise ValueError('Reference path was not resolved')
     save_json(run / 'config.json', cfg); save_json(run / 'prompt_api.json', prompt); save_json(run / 'workflow_ui.json', ui)
     manifest = {'method': 'LTX25_BF16_FHD_FUSION33_EULER', 'source_original': str(source), 'source_sha256': sha(source),
-                'source_start_frame': start, 'frame_count': 65, 'fps': 25, 'width': 1920, 'height': 1088,
-                'original_grid': [4096,2160], 'prefix': prefix, 'reference_sha256': sha(reference),
+                'source_start_frame': start, 'frame_count': count, 'fps': 25, 'width': 1920, 'height': 1088,
+                'original_grid': list(grid), 'prefix': prefix, 'reference_sha256': sha(reference),
                 'source_decode': 'BT709limited YUV to fullRGB8 code values; no extra EOTF',
-                'prior_fit': '1920x1013 fit, pad37top/38bottom; later remove y37:1050',
+                'prior_fit': 'fit inside 1920x1088 with black pad; later keep rows %d:%d' % GRIDS[grid],
                 'sampler': 'euler/nonancestral; temporal-only Fusion33, matching streamed33 guide, full spatial frame'}
     save_json(run / 'manifest.json', manifest); save_json(run / 'state.json', {'phase': 'prepared'})
-    return {'prepared_only': True, 'run': str(run), 'frames': 65, 'GPU_started': False}
+    return {'prepared_only': True, 'run': str(run), 'frames': count, 'GPU_started': False}
 
 def collect(run):
     import numpy as np
@@ -75,8 +89,8 @@ def collect(run):
     if not stage.is_relative_to(output_root):
         raise ValueError('Comfy output prefix escapes configured root')
     files = sorted(stage.glob('matte_float_*.exr'))
-    if len(files) != 65:
-        raise ValueError('Expected exactly65 native F32 matte EXRs; preserve outputs and investigate')
+    if len(files) != manifest['frame_count']:
+        raise ValueError('Expected exactly frame_count native F32 matte EXRs; preserve outputs and investigate')
     rows = []
     for local, origin in enumerate(files):
         index = local + 1
@@ -90,7 +104,7 @@ def collect(run):
         if set(channels) != set('RGB') or channels['R'].shape != (1088,1920):
             raise ValueError('Native raw matte has wrong FLOAT32 channel/grid contract')
         alpha = np.clip((np.float32(.299)*channels['R'] + np.float32(.587)*channels['G']) + np.float32(.114)*channels['B'], 0, 1)
-        mapped = map_prior(alpha)
+        mapped = map_prior(alpha, manifest['original_grid'])
         prior = run / f'assets/raw_prior_rgba_float32/alpha_{index:05d}.exr'
         if prior.exists():
             from .media import bit_exact
@@ -101,10 +115,10 @@ def collect(run):
         source = run / f'assets/source/source_{index:05d}.png'
         rows.append({**frame_contract(local, manifest['source_start_frame']), 'raw_prior_A_pixel_sha256': pixel_sha(mapped),
                      'inputs': {k: {'path': str(p), 'sha256': sha(p)} for k,p in [('source',source),('raw_prior',prior),('raw_ltx_rgb',raw)]}})
-    ledger = {'width':4096,'height':2160,'fps':25,'frame_count':65,'method':'Native4Ksource + mapped BF16 FHD raw LTX prior',
+    ledger = {'width':manifest['original_grid'][0],'height':manifest['original_grid'][1],'fps':25,'frame_count':manifest['frame_count'],'method':'Native UHD source + mapped BF16 FHD raw LTX prior',
               'source_original': manifest['source_original'], 'source_sha256': manifest['source_sha256'], 'frames':rows}
     save_json(ledger_path,ledger)
-    return {'status':'COLLECTED_65_NATIVE_PRIORS','ledger':str(ledger_path)}
+    return {'status':'COLLECTED_%d_NATIVE_PRIORS' % manifest['frame_count'],'ledger':str(ledger_path)}
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -152,7 +166,10 @@ def main():
         else:
             deadline=time.monotonic()+args.timeout
             while True:
-                result=status(run,api)
+                try:result=status(run,api)
+                except (TimeoutError,OSError) as exc:  # busy server: read-only poll again later, never resubmit
+                    if time.monotonic()>deadline:raise
+                    print('status poll failed, retrying:',type(exc).__name__,exc,file=sys.stderr,flush=True);time.sleep(30);continue
                 if result['phase'] in ('completed','failed'):break
                 if time.monotonic()>deadline:raise TimeoutError('Owned UUID may still be running; wait/status never resubmits')
                 time.sleep(5)
